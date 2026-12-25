@@ -115,19 +115,21 @@
       margin-bottom: 6px;
     }
 
-    input[type="number"] {
+    input[type="number"],
+    select {
       width: 100%;
       padding: 11px 13px;
       border: 1px solid #c7d5cd;
       border-radius: var(--radius-sm);
-      font-size: 15px;
+      font-size: 14.5px;
       color: var(--text);
       background: #fafcfb;
       outline: none;
       transition: border-color 0.15s, box-shadow 0.15s;
     }
 
-    input[type="number"]:focus {
+    input[type="number"]:focus,
+    select:focus {
       border-color: var(--accent);
       background: #fff;
       box-shadow: 0 0 0 3px rgba(15, 110, 82, 0.12);
@@ -155,6 +157,66 @@
       background: var(--accent-soft);
       border-color: var(--accent);
       color: var(--accent);
+    }
+
+    .options-stack {
+      margin-top: 16px;
+      background: #f7faf8;
+      border: 1px solid var(--border);
+      border-radius: var(--radius-md);
+      padding: 12px 14px;
+      display: grid;
+      gap: 12px;
+    }
+
+    .options-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 14px;
+      flex-wrap: wrap;
+    }
+
+    .checkbox-label {
+      display: inline-flex;
+      align-items: center;
+      gap: 9px;
+      margin: 0;
+      cursor: pointer;
+      font-size: 13.5px;
+      font-weight: 600;
+      user-select: none;
+    }
+
+    .checkbox-label input[type="checkbox"] {
+      width: 17px;
+      height: 17px;
+      accent-color: var(--accent);
+      cursor: pointer;
+    }
+
+    .position-control {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .position-control label {
+      margin: 0;
+      font-size: 12.5px;
+      color: var(--muted);
+      white-space: nowrap;
+    }
+
+    .position-control select {
+      width: auto;
+      padding: 7px 11px;
+      font-size: 13px;
+    }
+
+    .position-control.disabled {
+      opacity: 0.45;
+      pointer-events: none;
     }
 
     .preview-box {
@@ -190,6 +252,7 @@
       text-align: center;
       font-size: 12.5px;
       font-weight: 700;
+      position: relative;
     }
 
     .sheet-cell span {
@@ -368,6 +431,32 @@
         <button class="chip" type="button" onclick="setRange(1, 604)">Full Mushaf (Pages 1–604)</button>
       </div>
 
+      <div class="options-stack">
+        <div class="options-row">
+          <label class="checkbox-label" for="showPageNumbers">
+            <input id="showPageNumbers" type="checkbox" checked onchange="togglePositionControl()" />
+            Show page numbers on each page
+          </label>
+          <div id="positionControl" class="position-control">
+            <label for="numberPosition">Position:</label>
+            <select id="numberPosition">
+              <option value="bottom-center" selected>Bottom Center</option>
+              <option value="bottom-right">Bottom Right</option>
+              <option value="bottom-left">Bottom Left</option>
+              <option value="top-center">Top Center</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="options-row">
+          <label class="checkbox-label" for="zipToggle">
+            <input id="zipToggle" type="checkbox" checked onchange="updateDownloadLabel()" />
+            Download batch as a single ZIP file
+          </label>
+          <span class="subtitle" id="zipHint">Saves all sheets in one .zip archive</span>
+        </div>
+      </div>
+
       <div class="preview-box">
         <div class="preview-header">
           <span>Reading Order on First Sheet (Right to Left)</span>
@@ -380,7 +469,7 @@
         <span class="subtitle">Ready to save as high-resolution landscape PNGs.</span>
         <div class="btn-group">
           <button id="downloadAllBtn" class="btn-secondary" type="button" onclick="downloadAll()" disabled>
-            Download All PNGs
+            Download All (ZIP)
           </button>
           <button id="generateBtn" class="btn-primary" type="button" onclick="generateSheets()">
             Create PNG Sheets
@@ -404,10 +493,129 @@
     const PAGE_SOURCE_BASE = "https://raw.githubusercontent.com/GovarJabbar/Quran-PNG/refs/heads/master";
     const generatedSheets = [];
 
+    // Precompute CRC-32 table for standard ZIP archives
+    const CRC32_TABLE = (() => {
+      const table = new Uint32Array(256);
+      for (let i = 0; i < 256; i++) {
+        let c = i;
+        for (let k = 0; k < 8; k++) {
+          c = (c & 1) ? (0xedb88320 ^ (c >>> 1)) : (c >>> 1);
+        }
+        table[i] = c >>> 0;
+      }
+      return table;
+    })();
+
+    function crc32(bytes) {
+      let crc = 0xffffffff;
+      for (let i = 0; i < bytes.length; i++) {
+        crc = CRC32_TABLE[(crc ^ bytes[i]) & 0xff] ^ (crc >>> 8);
+      }
+      return (crc ^ 0xffffffff) >>> 0;
+    }
+
+    function dataUrlToUint8Array(dataUrl) {
+      const base64 = dataUrl.split(",")[1] || "";
+      const binary = atob(base64);
+      const out = new Uint8Array(binary.length);
+      for (let i = 0; i < binary.length; i++) {
+        out[i] = binary.charCodeAt(i);
+      }
+      return out;
+    }
+
+    function buildZipBlob(files) {
+      const encoder = new TextEncoder();
+      const localParts = [];
+      const centralParts = [];
+      let offset = 0;
+
+      for (const file of files) {
+        const nameBytes = encoder.encode(file.name);
+        const dataBytes = file.bytes;
+        const checksum = crc32(dataBytes);
+        const size = dataBytes.length;
+
+        // Local file header (30 bytes + name)
+        const localHeader = new Uint8Array(30 + nameBytes.length);
+        const lv = new DataView(localHeader.buffer);
+        lv.setUint32(0, 0x04034b50, true);
+        lv.setUint16(4, 20, true);
+        lv.setUint16(6, 0x0800, true); // UTF-8 filename flag
+        lv.setUint16(8, 0, true);    // STORE (no compression)
+        lv.setUint16(10, 0, true);
+        lv.setUint16(12, 0x0021, true);
+        lv.setUint32(14, checksum, true);
+        lv.setUint32(18, size, true);
+        lv.setUint32(22, size, true);
+        lv.setUint16(26, nameBytes.length, true);
+        lv.setUint16(28, 0, true);
+        localHeader.set(nameBytes, 30);
+
+        localParts.push(localHeader, dataBytes);
+
+        // Central directory header (46 bytes + name)
+        const centralHeader = new Uint8Array(46 + nameBytes.length);
+        const cv = new DataView(centralHeader.buffer);
+        cv.setUint32(0, 0x02014b50, true);
+        cv.setUint16(4, 20, true);
+        cv.setUint16(6, 20, true);
+        cv.setUint16(8, 0x0800, true);
+        cv.setUint16(10, 0, true);
+        cv.setUint16(12, 0, true);
+        cv.setUint16(14, 0x0021, true);
+        cv.setUint32(16, checksum, true);
+        cv.setUint32(20, size, true);
+        cv.setUint32(24, size, true);
+        cv.setUint16(28, nameBytes.length, true);
+        cv.setUint16(30, 0, true);
+        cv.setUint16(32, 0, true);
+        cv.setUint16(34, 0, true);
+        cv.setUint16(36, 0, true);
+        cv.setUint32(38, 0, true);
+        cv.setUint32(42, offset, true);
+        centralHeader.set(nameBytes, 46);
+
+        centralParts.push(centralHeader);
+        offset += localHeader.length + dataBytes.length;
+      }
+
+      let centralSize = 0;
+      for (const part of centralParts) centralSize += part.length;
+
+      // End of central directory record (22 bytes)
+      const eocd = new Uint8Array(22);
+      const ev = new DataView(eocd.buffer);
+      ev.setUint32(0, 0x06054b50, true);
+      ev.setUint16(4, 0, true);
+      ev.setUint16(6, 0, true);
+      ev.setUint16(8, files.length, true);
+      ev.setUint16(10, files.length, true);
+      ev.setUint32(12, centralSize, true);
+      ev.setUint32(16, offset, true);
+      ev.setUint16(20, 0, true);
+
+      return new Blob([...localParts, ...centralParts, eocd], { type: "application/zip" });
+    }
+
     function setRange(start, end) {
       document.getElementById("startPage").value = start;
       document.getElementById("endPage").value = end;
       updatePreview();
+    }
+
+    function togglePositionControl() {
+      const enabled = document.getElementById("showPageNumbers").checked;
+      const ctrl = document.getElementById("positionControl");
+      ctrl.classList.toggle("disabled", !enabled);
+    }
+
+    function updateDownloadLabel() {
+      const useZip = document.getElementById("zipToggle").checked;
+      const btn = document.getElementById("downloadAllBtn");
+      const hint = document.getElementById("zipHint");
+      btn.textContent = useZip ? "Download All (ZIP)" : "Download All PNGs";
+      hint.textContent = useZip ? "Saves all sheets in one .zip archive" : "Downloads each .png file separately";
     }
 
     function updatePreview() {
@@ -419,9 +627,6 @@
       document.getElementById("sheetCountHint").textContent =
         `${sheets} PNG sheet${sheets === 1 ? "" : "s"} (${totalPages} page${totalPages === 1 ? "" : "s"})`;
 
-      // Right-to-left visual slots from left column to right column:
-      // Top row: 4th page (left), 3rd, 2nd, 1st page (right)
-      // Bottom row: 8th page (left), 7th, 6th, 5th page (right)
       const slots = [
         { offset: 3, label: "Top Left" },
         { offset: 2, label: "Top Center-L" },
@@ -479,7 +684,21 @@
       });
     }
 
-    function renderRtl4x2Sheet(images) {
+    function drawRoundedPill(ctx, x, y, width, height, radius) {
+      ctx.beginPath();
+      ctx.moveTo(x + radius, y);
+      ctx.lineTo(x + width - radius, y);
+      ctx.quadraticCurveTo(x + width, y, x + width, y + radius);
+      ctx.lineTo(x + width, y + height - radius);
+      ctx.quadraticCurveTo(x + width, y + height, x + width - radius, y + height);
+      ctx.lineTo(x + radius, y + height);
+      ctx.quadraticCurveTo(x, y + height, x, y + height - radius);
+      ctx.lineTo(x, y + radius);
+      ctx.quadraticCurveTo(x, y, x + radius, y);
+      ctx.closePath();
+    }
+
+    function renderRtl4x2Sheet(pageEntries, options) {
       const cols = 4;
       const rows = 2;
       const cellW = 800;
@@ -498,7 +717,8 @@
       ctx.fillStyle = "#ffffff";
       ctx.fillRect(0, 0, width, height);
 
-      images.forEach((img, idx) => {
+      pageEntries.forEach((entry, idx) => {
+        const { img, page } = entry;
         const row = Math.floor(idx / cols);
         const rtlSlot = idx % cols;
         const col = (cols - 1) - rtlSlot;
@@ -515,6 +735,39 @@
         const dy = y0 + Math.floor((cellH - drawH) / 2);
 
         ctx.drawImage(img, dx, dy, drawW, drawH);
+
+        if (options.showPageNumbers) {
+          const label = String(page);
+          ctx.save();
+          ctx.font = "700 32px 'Segoe UI', system-ui, -apple-system, sans-serif";
+          ctx.textBaseline = "middle";
+          ctx.textAlign = "center";
+
+          const textW = ctx.measureText(label).width;
+          const badgePadX = 18;
+          const badgeH = 44;
+          const badgeW = Math.max(58, Math.ceil(textW + badgePadX * 2));
+          const margin = 18;
+
+          let bx = dx + (drawW - badgeW) / 2;
+          let by = dy + drawH - badgeH - margin;
+
+          if (options.numberPosition === "bottom-right") {
+            bx = dx + drawW - badgeW - margin;
+          } else if (options.numberPosition === "bottom-left") {
+            bx = dx + margin;
+          } else if (options.numberPosition === "top-center") {
+            by = dy + margin;
+          }
+
+          drawRoundedPill(ctx, bx, by, badgeW, badgeH, 22);
+          ctx.fillStyle = "rgba(15, 110, 82, 0.92)";
+          ctx.fill();
+
+          ctx.fillStyle = "#ffffff";
+          ctx.fillText(label, bx + badgeW / 2, by + badgeH / 2 + 1);
+          ctx.restore();
+        }
       });
 
       return canvas;
@@ -533,6 +786,8 @@
 
       const startPage = parseInt(document.getElementById("startPage").value, 10);
       const endPage = parseInt(document.getElementById("endPage").value, 10);
+      const showPageNumbers = document.getElementById("showPageNumbers").checked;
+      const numberPosition = document.getElementById("numberPosition").value;
 
       if (!Number.isInteger(startPage) || !Number.isInteger(endPage) || startPage < 1 || endPage < 1) {
         errorBox.textContent = "Please enter valid page numbers starting from 1.";
@@ -564,21 +819,21 @@
       try {
         for (let sIdx = 0; sIdx < batches.length; sIdx++) {
           const batch = batches[sIdx];
-          const batchImgs = [];
+          const batchEntries = [];
 
           for (const page of batch) {
             step++;
             progressFill.style.width = `${Math.round((step / totalSteps) * 100)}%`;
             statusText.textContent = `Loading page ${page} (${step} of ${totalSteps})...`;
             const img = await loadPageImage(page);
-            batchImgs.push(img);
+            batchEntries.push({ img, page });
           }
 
           step++;
           progressFill.style.width = `${Math.round((step / totalSteps) * 100)}%`;
           statusText.textContent = `Creating sheet ${sIdx + 1} of ${batches.length} (Pages ${batch[0]}–${batch[batch.length - 1]})...`;
 
-          const canvas = renderRtl4x2Sheet(batchImgs);
+          const canvas = renderRtl4x2Sheet(batchEntries, { showPageNumbers, numberPosition });
           const dataUrl = canvas.toDataURL("image/png");
           const fileName = `mushaf_sheet_${String(sIdx + 1).padStart(3, "0")}_p${batch[0]}-p${batch[batch.length - 1]}.png`;
 
@@ -607,6 +862,31 @@
     }
 
     function downloadAll() {
+      if (!generatedSheets.length) return;
+      const useZip = document.getElementById("zipToggle").checked;
+
+      if (useZip) {
+        const zipFiles = generatedSheets.map((sheet) => ({
+          name: sheet.fileName,
+          bytes: dataUrlToUint8Array(sheet.dataUrl),
+        }));
+        const zipBlob = buildZipBlob(zipFiles);
+        const zipUrl = URL.createObjectURL(zipBlob);
+        const startP = document.getElementById("startPage").value || "1";
+        const endP = document.getElementById("endPage").value || startP;
+        const zipName = `mushaf_4x2_sheets_p${startP}-p${endP}.zip`;
+
+        const link = document.createElement("a");
+        link.href = zipUrl;
+        link.download = zipName;
+        document.body.appendChild(link);
+        link.click();
+        link.remove();
+
+        setTimeout(() => URL.revokeObjectURL(zipUrl), 4000);
+        return;
+      }
+
       generatedSheets.forEach((sheet, idx) => {
         setTimeout(() => {
           const link = document.createElement("a");
@@ -619,6 +899,8 @@
       });
     }
 
+    togglePositionControl();
+    updateDownloadLabel();
     updatePreview();
   </script>
 </body>
